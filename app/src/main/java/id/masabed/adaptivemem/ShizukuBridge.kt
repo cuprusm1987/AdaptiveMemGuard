@@ -69,4 +69,19 @@ object ShizukuBridge {
             Result.failure(t)
         }
     }
+
+    /**
+     * Melindungi AdaptiveMemGuard dan Shizuku dari pembatasan Doze/standby sistem via shell.
+     */
+    suspend fun applySelfPersistence(packageName: String) {
+        if (!hasPermission()) return
+        val cmds = listOf(
+            "dumpsys deviceidle whitelist +$packageName",
+            "am set-standby-bucket $packageName active",
+            "cmd appops set $packageName RUN_IN_BACKGROUND allow",
+            "cmd appops set $packageName RUN_ANY_IN_BACKGROUND allow",
+            "cmd appops set $packageName START_FOREGROUND allow"
+        )
+        cmds.forEach { runShell(it) }
+    }
 }

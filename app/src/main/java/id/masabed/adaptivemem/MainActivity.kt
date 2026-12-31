@@ -1,10 +1,18 @@
 package id.masabed.adaptivemem
 
+import android.Manifest
+import android.annotation.SuppressLint
+import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.PowerManager
+import android.provider.Settings
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -16,6 +24,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import androidx.core.content.ContextCompat
+import androidx.lifecycle.lifecycleScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import rikka.shizuku.Shizuku
@@ -28,11 +38,23 @@ class MainActivity : ComponentActivity() {
     private lateinit var engine: AdaptiveMemoryEngine
 
     private val shizukuPermissionState = mutableStateOf(false)
+    private val notifLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { /* status izin notifikasi diperbarui oleh sistem */ }
+
     private val binderListener = Shizuku.OnBinderReceivedListener {
-        shizukuPermissionState.value = ShizukuBridge.hasPermission()
+        val ready = ShizukuBridge.hasPermission()
+        shizukuPermissionState.value = ready
+        if (ready) {
+            lifecycleScope.launch { ShizukuBridge.applySelfPersistence(packageName) }
+        }
     }
     private val permListener = Shizuku.OnRequestPermissionResultListener { _, _ ->
-        shizukuPermissionState.value = ShizukuBridge.hasPermission()
+        val ready = ShizukuBridge.hasPermission()
+        shizukuPermissionState.value = ready
+        if (ready) {
+            lifecycleScope.launch { ShizukuBridge.applySelfPersistence(packageName) }
+        }
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -40,6 +62,17 @@ class MainActivity : ComponentActivity() {
         policyStore = AppPolicyStore(this)
         engine = AdaptiveMemoryEngine(this, policyStore)
         shizukuPermissionState.value = ShizukuBridge.hasPermission()
+
+        requestNotificationPermissionIfNeeded()
+
+        // FIX UTAMA: langsung jalankan service jika Auto-Pilot sudah ON saat app dibuka
+        if (policyStore.isAutoPilotEnabled) {
+            AdaptiveGuardService.start(this)
+            ServiceWatchdogReceiver.scheduleNext(this)
+        }
+        if (shizukuPermissionState.value) {
+            lifecycleScope.launch { ShizukuBridge.applySelfPersistence(packageName) }
+        }
 
         Shizuku.addBinderReceivedListener(binderListener)
         Shizuku.addRequestPermissionResultListener(permListener)
@@ -52,21 +85,41 @@ class MainActivity : ComponentActivity() {
                         policyStore = policyStore,
                         engine = engine,
                         onRequestShizuku = { ShizukuBridge.requestPermission() },
+                        onRequestIgnoreBattery = { openIgnoreBatteryOptimizations() },
                         onStartService = {
-                            val i = Intent(this, AdaptiveGuardService::class.java)
-                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                                startForegroundService(i)
-                            } else {
-                                startService(i)
-                            }
+                            AdaptiveGuardService.start(this)
+                            ServiceWatchdogReceiver.scheduleNext(this)
                         },
-                        onStopService = {
-                            val i = Intent(this, AdaptiveGuardService::class.java)
-                                .setAction(AdaptiveGuardService.ACTION_STOP)
-                            startService(i)
-                        }
+                        onStopService = { AdaptiveGuardService.stop(this) }
                     )
                 }
+            }
+        }
+    }
+
+    private fun requestNotificationPermissionIfNeeded() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            val granted = ContextCompat.checkSelfPermission(
+                this,
+                Manifest.permission.POST_NOTIFICATIONS
+            ) == PackageManager.PERMISSION_GRANTED
+            if (!granted) {
+                notifLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+            }
+        }
+    }
+
+    @SuppressLint("BatteryLife")
+    private fun openIgnoreBatteryOptimizations() {
+        val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
+        if (!pm.isIgnoringBatteryOptimizations(packageName)) {
+            val intent = Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS).apply {
+                data = Uri.parse("package:$packageName")
+            }
+            try {
+                startActivity(intent)
+            } catch (_: Throwable) {
+                startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
             }
         }
     }
@@ -84,15 +137,19 @@ private fun DashboardScreen(
     policyStore: AppPolicyStore,
     engine: AdaptiveMemoryEngine,
     onRequestShizuku: () -> Unit,
+    onRequestIgnoreBattery: () -> Unit,
     onStartService: () -> Unit,
     onStopService: () -> Unit
 ) {
     val context = androidx.compose.ui.platform.LocalContext.current
     val scope = rememberCoroutineScope()
+    val pm = remember { context.getSystemService(Context.POWER_SERVICE) as PowerManager }
     var snapshot by remember { mutableStateOf(SystemTelemetryReader.readSnapshot(context)) }
     var autoPilot by remember { mutableStateOf(policyStore.isAutoPilotEnabled) }
     var emergencyStop by remember { mutableStateOf(policyStore.isEmergencyForceStopEnabled) }
     var running by remember { mutableStateOf(false) }
+    var serviceAlive by remember { mutableStateOf(AdaptiveGuardService.isRunning) }
+    var batteryIgnored by remember { mutableStateOf(pm.isIgnoringBatteryOptimizations(context.packageName)) }
     var logs by remember { mutableStateOf(listOf<OptimizationActionLog>()) }
     var topApps by remember { mutableStateOf(listOf<AppRamUsage>()) }
     var whitelistVersion by remember { mutableStateOf(0) }
@@ -100,6 +157,8 @@ private fun DashboardScreen(
     LaunchedEffect(shizukuReady) {
         while (true) {
             snapshot = SystemTelemetryReader.readSnapshot(context)
+            serviceAlive = AdaptiveGuardService.isRunning
+            batteryIgnored = pm.isIgnoringBatteryOptimizations(context.packageName)
             if (shizukuReady) {
                 topApps = SystemTelemetryReader.readTopUserAppRam(12)
             }
@@ -132,6 +191,30 @@ private fun DashboardScreen(
             color = MaterialTheme.colorScheme.onSurfaceVariant
         )
 
+        // Kartu Status Proteksi Latar Belakang
+        Card(shape = RoundedCornerShape(16.dp), modifier = Modifier.fillMaxWidth()) {
+            Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text("Status Proteksi Latar Belakang", fontWeight = FontWeight.SemiBold)
+                Text(
+                    text = if (serviceAlive) "Layanan Aktif • Watchdog 5 menit & Auto-Start ON"
+                    else "Layanan Belum Berjalan — aktifkan Auto-Pilot",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = if (serviceAlive) Color(0xFF22C55E) else Color(0xFFF59E0B)
+                )
+                if (!batteryIgnored) {
+                    Button(onClick = onRequestIgnoreBattery, modifier = Modifier.fillMaxWidth()) {
+                        Text("Bebaskan dari Pembatasan Baterai")
+                    }
+                } else {
+                    Text(
+                        "Baterai: Tidak Dibatasi (Doze Whitelist aktif)",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = Color(0xFF22C55E)
+                    )
+                }
+            }
+        }
+
         Card(shape = RoundedCornerShape(16.dp), modifier = Modifier.fillMaxWidth()) {
             Row(
                 modifier = Modifier
@@ -143,7 +226,7 @@ private fun DashboardScreen(
                 Column(modifier = Modifier.weight(1f)) {
                     Text("Akses Sistem (Shizuku)", fontWeight = FontWeight.SemiBold)
                     Text(
-                        if (shizukuReady) "Terhubung & siap mengoptimasi"
+                        if (shizukuReady) "Terhubung & proteksi diri aktif"
                         else "Belum aktif — buka aplikasi Shizuku lalu izinkan",
                         style = MaterialTheme.typography.bodySmall,
                         color = if (shizukuReady) Color(0xFF22C55E) else Color(0xFFF59E0B)
@@ -258,7 +341,6 @@ private fun DashboardScreen(
             }
         }
 
-        // Daftar Aplikasi & Whitelist langsung dari Shizuku dumpsys
         if (topApps.isNotEmpty()) {
             key(whitelistVersion) {
                 Card(shape = RoundedCornerShape(16.dp), modifier = Modifier.fillMaxWidth()) {
